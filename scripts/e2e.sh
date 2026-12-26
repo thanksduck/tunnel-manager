@@ -64,6 +64,26 @@ expect "$name" status up
 "$TNL" down "$name"
 if pgrep -f "ssh .*-L $MANUAL:" >/dev/null; then echo "FAIL: imported ssh still running after down"; exit 1; fi
 
+step "lease: private socket, no port, history"
+lease() { "$TNL" lease web --json "$@" | python3 -c "import json,sys; d=json.load(sys.stdin); print(d['id'], d['socket'])"; }
+over() { curl -fsS --max-time 3 --unix-socket "$1" http://web/ >/dev/null; }
+gone() { for i in $(seq 1 20); do [ -e "$1" ] || return 0; sleep 0.5; done; echo "FAIL: $1 is still there"; exit 1; }
+"$TNL" set web access=lease
+if "$TNL" up web >/dev/null 2>&1; then echo "FAIL: a lease-only tunnel was left open"; exit 1; fi
+read -r id sock < <(lease --for e2e --why "first")
+over "$sock"
+[ "$(stat -c %a "$(dirname "$sock")")" = 700 ] || { echo "FAIL: other users can reach the socket"; exit 1; }
+if fetch "$LOCAL" 2>/dev/null; then echo "FAIL: a lease opened port $LOCAL"; exit 1; fi
+"$TNL" release "$id" && gone "$sock"
+
+step "lease ends by itself: time, session, crash"
+read -r _ sock < <(lease --for e2e --ttl 3s) && over "$sock" && gone "$sock"
+sleep 60 & session=$!
+read -r _ sock < <(lease --for e2e --pid $session) && over "$sock" && kill $session && gone "$sock"
+read -r _ sock < <(lease --for e2e --ttl 1h) && pkill -9 -f "__hold" && "$TNL" leases && gone "$sock"
+if pgrep -f "ssh .*$sock:" >/dev/null; then echo "FAIL: ssh outlived its lease"; exit 1; fi
+"$TNL" leases --all
+
 step "final state"
 "$TNL" ls
 echo; echo "e2e passed"

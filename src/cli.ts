@@ -18,10 +18,11 @@ import {
   type View,
 } from "./core";
 import { deleteTunnel, listEvents } from "./db";
-import { daemonStatus, installDaemon, runDaemon, uninstallDaemon } from "./daemon";
+import { daemonStatus, installDaemon, runDaemon, selfCommand, uninstallDaemon } from "./daemon";
+import { holdLease, listLeases, openLease, parseTtl, releaseAllOf, releaseLease } from "./leases";
 import { DB_PATH, logPath } from "./paths";
 import { logTail, parseForward } from "./ssh";
-import { bold, cyan, dim, fit, fmtTime, gray, green, layout, red, row, yellow } from "./ui/ansi";
+import { bold, cyan, dim, fit, fmtDuration, fmtTime, gray, green, layout, red, row, yellow } from "./ui/ansi";
 import { summary, TUNNEL_COLS, tunnelCells } from "./ui/tunnels";
 
 const HELP = `${bold("tnl")} ${dim(`v${pkg.version}`)} — Tailscale-aware SSH tunnel manager
@@ -34,16 +35,21 @@ ${bold("Usage")}
   tnl up <name...|all> [-y]        start (and keep alive) tunnels
   tnl down <name...|all>           stop tunnels
   tnl restart <name...|all>
-  tnl set <name> key=value ...     keys: name host local remote service tailnet fallback note
+  tnl set <name> key=value ...     keys: name host local remote service tailnet fallback note access
   tnl rm <name...> [-y]
   tnl logs <name> [-n 40]          history and ssh output
   tnl import                       adopt ssh -L processes that are already running
   tnl ts                           Tailscale accounts and machines
   tnl ts switch <tailnet> [-y]     switch account (shows which tunnels drop)
+  tnl lease <name> --for <who> [--ttl 15m] [--pid <n>] [--why <text>] [--json]
+                                   private tunnel for one agent or script, closed by itself
+  tnl leases [--all] [--json]      open leases, or the history of who used what
+  tnl release <id...|all>          close leases now
   tnl daemon install|uninstall|status|run    background supervisor (launchd / systemd)
 
 ${bold("Example")}
   tnl add wellvibe-db root@wellvibe 17600:5432 --up
+  tnl set wellvibe-db access=lease      # never left open, only leased
 
 ${dim(`data: ${DB_PATH}`)}`;
 
@@ -125,7 +131,11 @@ async function cmdUp(names: string[], yes: boolean) {
       warn(`${v.name}: tailnet ${v.tailnet} is inactive, using fallback ${v.fallback}`);
     }
     const res = await bringUp(v.id);
-    if (!res.ok) bad(`${v.name}: ${res.error}`);
+    if (!res.ok) {
+      bad(`${v.name}: ${res.error}`);
+      process.exitCode = 1;
+      if (v.access === "lease") continue;
+    }
     started.push(v.id);
   }
   if (started.length) await settle(started);
@@ -156,6 +166,11 @@ async function main() {
       tailnet: { type: "string" },
       fallback: { type: "string" },
       note: { type: "string" },
+      for: { type: "string" },
+      ttl: { type: "string" },
+      pid: { type: "string" },
+      why: { type: "string" },
+      all: { type: "boolean" },
     },
   });
   const [cmd, ...args] = positionals;
@@ -225,6 +240,7 @@ async function main() {
     case "remove": {
       for (const v of pick(await snapshot(), args)) {
         if (!ask(`Delete tunnel ${v.name} (local port ${v.local_port})?`, yes)) continue;
+        await releaseAllOf(v.id);
         await takeDown(v.id);
         deleteTunnel(v.id);
         ok(`deleted ${v.name}`);
@@ -239,7 +255,7 @@ async function main() {
       const patch = parseKV(kv);
       const input: TunnelInput = {
         name: v!.name, host: v!.host, local_port: v!.local_port, remote_host: v!.remote_host, remote_port: v!.remote_port,
-        service: v!.service, tailnet: v!.tailnet, fallback: v!.fallback, note: v!.note,
+        service: v!.service, tailnet: v!.tailnet, fallback: v!.fallback, note: v!.note, access: v!.access,
       };
       for (const [k, val] of Object.entries(patch)) {
         if (k === "local") input.local_port = Number(val);
@@ -249,13 +265,52 @@ async function main() {
           input.remote_port = Number(p);
         } else if (k === "name" || k === "host") input[k] = val;
         else if (k === "service" || k === "tailnet" || k === "fallback" || k === "note") input[k] = val === "" || val === "none" ? null : val;
-        else throw new UsageError(`unknown key ${k} — use name host local remote service tailnet fallback note`);
+        else if (k === "access") input.access = val as TunnelInput["access"];
+        else throw new UsageError(`unknown key ${k} — use name host local remote service tailnet fallback note access`);
       }
+      if (Object.keys(patch).some((k) => ["name", "host", "remote", "tailnet", "fallback"].includes(k))) await releaseAllOf(v!.id);
       const { restarted } = await editTunnel(v!.id, input);
       ok(`updated ${input.name}`);
       if (restarted) await settle([v!.id]);
       return;
     }
+
+    case "lease": {
+      const [v] = pick(await snapshot(), args.slice(0, 1));
+      const watchPid = flags.pid === undefined ? undefined : Number(flags.pid);
+      if (watchPid !== undefined && !(Number.isInteger(watchPid) && watchPid > 1)) throw new UsageError("--pid must be a process id");
+      const lease = await openLease(
+        v!,
+        { who: flags.for ?? "", why: flags.why, watchPid, ttlMs: flags.ttl ? parseTtl(flags.ttl) : undefined },
+        selfCommand(),
+      );
+      if (flags.json) return console.log(JSON.stringify(lease));
+      ok(`lease ${bold(lease.id)} on ${v!.name} for ${lease.who}, until ${fmtTime(lease.expires_at)}`);
+      console.log(`  ${lease.socket}`);
+      if (v!.service === "postgres") console.log(dim(`  psql -h ${lease.dir} -p ${lease.port} -U <role> <database>`));
+      return;
+    }
+
+    case "leases": {
+      const rows = await listLeases(flags.all);
+      if (flags.json) return console.log(JSON.stringify(rows, null, 2));
+      if (!rows.length) return console.log(dim(flags.all ? "no lease yet" : "no open lease"));
+      for (const l of rows) {
+        const state = l.ended_at ? dim(`${fmtTime(l.ended_at)} ${l.end_reason}`) : green(`${fmtDuration(l.expires_at - Date.now())} left`);
+        console.log(`${l.id}  ${fit(bold(l.tunnel), 16)} ${fit(l.who, 24)} ${dim(fmtTime(l.created_at))}  ${state}${l.why ? dim(`  ${l.why}`) : ""}`);
+      }
+      return;
+    }
+
+    case "release": {
+      if (!args.length) throw new UsageError("which lease? give one or more ids, or `all`");
+      const ids = args[0] === "all" ? (await listLeases()).map((l) => l.id) : args;
+      for (const id of ids) await releaseLease(id);
+      return ok(`closed ${ids.join(", ") || "nothing"}`);
+    }
+
+    case "__hold":
+      return holdLease(args[0] ?? "");
 
     case "logs":
     case "log": {

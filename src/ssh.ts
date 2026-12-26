@@ -102,6 +102,12 @@ export async function scan(): Promise<Scan> {
   return { procs, listeners };
 }
 
+/** Running ssh processes whose command line contains `text`. */
+export async function sshPidsWith(text: string): Promise<number[]> {
+  const lines = (await capture(["ps", "-axo", "pid=,args="])).split("\n");
+  return lines.filter((l) => /^\s*\d+\s+(\S*\/)?ssh\s/.test(l) && l.includes(text)).map((l) => Number.parseInt(l, 10));
+}
+
 /** `ss -ltnpH` lines: `LISTEN 0 128 127.0.0.1:17600 0.0.0.0:* users:(("ssh",pid=123,fd=5))`. */
 export function parseSs(out: string): Map<number, Listener> {
   const listeners = new Map<number, Listener>();
@@ -139,19 +145,22 @@ async function scanListeners(): Promise<Map<number, Listener>> {
   return useSs ? parseSs(await capture(["ss", "-ltnpH"])) : parseLsof(await capture(["lsof", "-nP", "-iTCP", "-sTCP:LISTEN", "-Fpcn"]));
 }
 
+export const SSH_OPTIONS = [
+  "-N",
+  "-o", "ExitOnForwardFailure=yes",
+  "-o", "ServerAliveInterval=15",
+  "-o", "ServerAliveCountMax=3",
+  "-o", "ConnectTimeout=10",
+  // tunnels run unattended: never block on a password or host-key prompt
+  "-o", "BatchMode=yes",
+  "-o", "StrictHostKeyChecking=accept-new",
+  // own connection: one shared through ControlMaster dies, or lives on, with somebody else's ssh
+  "-o", "ControlMaster=no",
+  "-o", "ControlPath=none",
+];
+
 export function sshArgs(t: Pick<Tunnel, "local_port" | "remote_host" | "remote_port">, dest: string): string[] {
-  return [
-    "-N",
-    "-o", "ExitOnForwardFailure=yes",
-    "-o", "ServerAliveInterval=15",
-    "-o", "ServerAliveCountMax=3",
-    "-o", "ConnectTimeout=10",
-    // tunnels run unattended: never block on a password or host-key prompt
-    "-o", "BatchMode=yes",
-    "-o", "StrictHostKeyChecking=accept-new",
-    "-L", `${t.local_port}:${t.remote_host}:${t.remote_port}`,
-    dest,
-  ];
+  return [...SSH_OPTIONS, "-L", `${t.local_port}:${t.remote_host}:${t.remote_port}`, dest];
 }
 
 /** Starts ssh in its own session so it outlives this process. Returns the pid. */

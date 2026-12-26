@@ -1,6 +1,6 @@
 {
   "name": "tunnel-manager",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Tailscale-aware SSH tunnel manager with a live terminal dashboard",
   "module": "src/cli.ts",
   "type": "module",

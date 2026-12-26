@@ -15,7 +15,7 @@ export const TUNNEL_COLS: Col[] = [
 function info(v: View): string {
   if (v.detail) return statusColor(v.status)(v.detail);
   if (v.status === "up" && v.restarts) return dim(`${v.restarts} restart${v.restarts === 1 ? "" : "s"}`);
-  return dim(v.note ?? "");
+  return dim([v.access === "lease" && "leases only", v.note].filter(Boolean).join(" · "));
 }
 
 function tailnet(v: View): string {

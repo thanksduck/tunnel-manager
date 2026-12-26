@@ -2,6 +2,7 @@ import { existsSync, mkdirSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { clearHeartbeat, daemonInfo, heartbeat, reconcile } from "./core";
+import { sweepLeases } from "./leases";
 import { HOME, LOG_DIR } from "./paths";
 import { tsState } from "./tailscale";
 
@@ -30,6 +31,7 @@ export async function runDaemon() {
     try {
       heartbeat();
       await reconcile();
+      await sweepLeases();
       const ts = await tsState();
       const now = ts.available ? `tailscale ${ts.backend || "unreachable"}, account ${ts.active?.tailnet ?? "none"}${ts.error ? ` (${ts.error})` : ""}` : "tailscale CLI not found";
       if (now !== seen) log((seen = now));
@@ -53,7 +55,7 @@ async function sh(...cmd: string[]) {
 }
 
 /** How the service manager should start us: the compiled binary, or `bun <script>` when run from source. */
-function selfCommand(): string[] {
+export function selfCommand(): string[] {
   if (!Bun.main.startsWith("/$bunfs/")) return [process.execPath, Bun.main];
   // Homebrew keeps each version in its own Cellar directory; point at the stable symlink so upgrades don't break the service
   const linked = process.execPath.replace(/\/Cellar\/tnl\/[^/]+\/bin\/tnl$/, "/bin/tnl");

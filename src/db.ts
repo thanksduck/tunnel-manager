@@ -17,6 +17,8 @@ export interface Tunnel {
   /** ssh destination to use when `tailnet` is not the active account */
   fallback: string | null;
   note: string | null;
+  /** `lease` = never left open: only `tnl lease` may use it */
+  access: "open" | "lease";
   desired: "up" | "down";
   pid: number | null;
   via: Via | null;
@@ -71,6 +73,15 @@ db.exec(`
   CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 `);
 
+if (!db.query("SELECT 1 FROM pragma_table_info('tunnels') WHERE name = 'access'").get()) {
+  try {
+    db.exec("ALTER TABLE tunnels ADD COLUMN access TEXT NOT NULL DEFAULT 'open'");
+  } catch (e) {
+    // another tnl process may have added it a moment ago
+    if (!String(e).includes("duplicate column")) throw e;
+  }
+}
+
 export const listTunnels = () =>
   db.query<Tunnel, []>("SELECT * FROM tunnels ORDER BY name").all();
 
@@ -81,7 +92,7 @@ export const getTunnelByName = (name: string) =>
   db.query<Tunnel, [string]>("SELECT * FROM tunnels WHERE name = ?").get(name);
 
 export type NewTunnel = Pick<Tunnel, "name" | "host" | "local_port" | "remote_host" | "remote_port"> &
-  Partial<Pick<Tunnel, "service" | "tailnet" | "fallback" | "note" | "desired" | "pid" | "via" | "started_at">>;
+  Partial<Pick<Tunnel, "service" | "tailnet" | "fallback" | "note" | "access" | "desired" | "pid" | "via" | "started_at">>;
 
 export function insertTunnel(t: NewTunnel): Tunnel {
   const row = { created_at: Date.now(), ...t };

@@ -112,6 +112,7 @@ export type StartResult = { ok: true } | { ok: false; error: string };
 function startTunnel(id: number, ts: TsState, sc: Scan): StartResult {
   const t = getTunnel(id);
   if (!t) return { ok: false, error: "tunnel no longer exists" };
+  if (t.access === "lease") return { ok: false, error: `${t.name} is only for leases: tnl lease ${t.name} --for <who>` };
   if (owned(t, sc)) return { ok: true };
   // another tnl process (CLI vs supervisor) may have started it since `sc` was taken
   if (t.pid && t.started_at && Date.now() - t.started_at < START_GRACE_MS && pidAlive(t.pid)) return { ok: true };
@@ -133,6 +134,7 @@ function startTunnel(id: number, ts: TsState, sc: Scan): StartResult {
 
 /** Marks a tunnel as wanted and starts it now. */
 export async function bringUp(id: number): Promise<StartResult> {
+  if (getTunnel(id)?.access === "lease") return startTunnel(id, await tsState(), await scan());
   updateTunnel(id, { desired: "up", fails: 0, next_retry_at: 0, last_error: null });
   const [sc, ts] = await Promise.all([scan(), tsState()]);
   return startTunnel(id, ts, sc);
@@ -256,6 +258,7 @@ export interface TunnelInput {
   tailnet?: string | null;
   fallback?: string | null;
   note?: string | null;
+  access?: Tunnel["access"];
 }
 
 export function validate(input: TunnelInput, editingId?: number): string | null {
@@ -265,6 +268,7 @@ export function validate(input: TunnelInput, editingId?: number): string | null 
   if (input.fallback && (/\s/.test(input.fallback) || input.fallback.startsWith("-"))) return "fallback must look like [user@]host";
   if (!port(input.local_port)) return "local port must be 1-65535";
   if (!port(input.remote_port)) return "remote port must be 1-65535";
+  if (input.access && input.access !== "open" && input.access !== "lease") return "access must be open or lease";
   if (!input.remote_host || /\s/.test(input.remote_host)) return "remote host is required";
   for (const t of listTunnels()) {
     if (t.id === editingId) continue;
@@ -289,9 +293,10 @@ export async function editTunnel(id: number, input: TunnelInput): Promise<{ rest
     (k) => (old[k] ?? null) !== (input[k] ?? null),
   );
   // stop the old process while the row still describes it, or it would be orphaned
-  if (rewired) await killTunnel(old, await scan());
-  updateTunnel(id, { ...input });
-  const restarted = rewired && old.desired === "up";
+  const closed = input.access === "lease" && old.access !== "lease";
+  if (rewired || closed) await killTunnel(old, await scan());
+  updateTunnel(id, { ...input, ...(closed && { desired: "down" as const }) });
+  const restarted = rewired && !closed && old.desired === "up";
   if (restarted) await bringUp(id);
   return { restarted };
 }
